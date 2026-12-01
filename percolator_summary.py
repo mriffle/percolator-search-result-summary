@@ -11,6 +11,7 @@ import shutil
 import sys
 import textwrap
 import xml.etree.ElementTree as ET
+import zlib
 from collections import Counter, namedtuple
 from pathlib import Path
 
@@ -221,7 +222,7 @@ ENZYMES = {
     "none": None,
 }
 FLANKS = re.compile(r"^([A-Z*-])\.(.*)\.([A-Z*-])$")
-MASS_SHIFT = re.compile(r"[+-](?:\d+(?:\.\d+)?|\.\d+)")
+MASS_SHIFT = re.compile(r"[+-](?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+|E\d+)?")
 BRACKETS = {"[": "]", "(": ")", "{": "}"}
 
 
@@ -239,40 +240,43 @@ def peptide_backbone(sequence):
     if sequence.isascii() and sequence.isalpha() and sequence.isupper():
         return sequence, False
 
-    residues = []
-    closing = []
-    modified = False
+    # Collapse each annotation to one placeholder, then validate its placement.
+    # This keeps punctuation in a modification name out of the sequence grammar.
+    notation = []
     i = 0
     while i < len(sequence):
         ch = sequence[i]
         if ch in BRACKETS:
-            closing.append(BRACKETS[ch])
-            modified = True
-        elif closing:
-            if ch == closing[-1]:
-                closing.pop()
-            elif ch in BRACKETS.values():
-                raise ValueError(f"mismatched modification brackets in {sequence!r}")
-        elif "A" <= ch <= "Z":
-            residues.append(ch)
-        elif (ch == "n" and i == 0 or ch == "c" and residues) and sequence[i+1:i+2] in BRACKETS:
-            # Comet terminal marker followed by an explicit modification.
-            pass
-        elif ch == "-" and (sequence[i-1:i] in BRACKETS.values()
-                             or sequence[i+1:i+2] in BRACKETS):
-            # Bracketed terminal modifications may be separated by a hyphen.
-            pass
-        else:
-            mass = MASS_SHIFT.match(sequence, i)
-            if not mass:
-                raise ValueError(f"unrecognized peptide notation {sequence!r}")
-            modified = True
+            start = i + 1
+            closing = [BRACKETS[ch]]
+            i += 1
+            while i < len(sequence) and closing:
+                part = sequence[i]
+                if part in BRACKETS:
+                    closing.append(BRACKETS[part])
+                elif part in BRACKETS.values():
+                    if part != closing.pop():
+                        raise ValueError(f"mismatched modification brackets in {sequence!r}")
+                i += 1
+            if closing or not sequence[start:i-1].strip():
+                raise ValueError(f"incomplete modification in {sequence!r}")
+            notation.append("@")
+            continue
+        mass = MASS_SHIFT.match(sequence, i)
+        if mass:
+            if sequence[mass.end():mass.end()+2] in ("E+", "E-"):
+                raise ValueError(f"ambiguous mass or modified glutamate in {sequence!r}; bracket the mass")
+            notation.append("@")
             i = mass.end()
             continue
+        if not ("A" <= ch <= "Z" or ch in "nc-"):
+            raise ValueError(f"unrecognized peptide notation {sequence!r}")
+        notation.append(ch)
         i += 1
-    if closing or not residues:
-        raise ValueError(f"incomplete peptide sequence {sequence!r}")
-    return "".join(residues), modified
+    form = "".join(notation)
+    if not re.fullmatch(r"(?:n?@+-?)?(?:[A-Z]@*)+(?:-@+|c@+)?", form):
+        raise ValueError(f"unrecognized peptide notation {sequence!r}")
+    return re.sub("[^A-Z]", "", form), "@" in form
 
 
 def median_length(lengths):
@@ -406,14 +410,20 @@ def summarize(args, xml, tables):
 def human_report(report, color, width, unicode=True):
     """Render the same numbers side by side or stacked to fit the terminal."""
     cyan, gold, bold, muted = "1;36", "1;33", "1", "2"
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        cyan, gold = "1;38;2;82;196;192", "1;38;2;225;158;60"
 
     def paint(value, style):
         return f"\x1b[{style}m{value}\x1b[0m" if color else str(value)
 
     rule, dot, le, dash = ("─", " · ", "≤", "—") if unicode else ("-", " | ", "<=", "-")
-    width = max(24, min(width, 78))
-    lines = [paint("PERCOLATOR", cyan) + "  " + paint("DDA search summary", bold),
-             paint(rule * width, muted)]
+    width = max(1, min(width, 78))
+    if width >= len("PERCOLATOR  DDA search summary"):
+        lines = [paint("PERCOLATOR", cyan) + "  " + paint("DDA search summary", bold)]
+    else:
+        lines = [paint(line, cyan) for line in textwrap.wrap("PERCOLATOR", width)]
+        lines.extend(paint(line, bold) for line in textwrap.wrap("DDA search summary", width))
+    lines.append(paint(rule * width, muted))
     names = {"psm": "PSM", "peptide": "Peptide", "protein": "Protein"}
     filters = []
     for level, criterion in report["filters"].items():
@@ -433,8 +443,9 @@ def human_report(report, color, width, unicode=True):
             ("Distinct bare sequences", f"{data['distinct_sequences']:,}"),
             ("Median length (aa)", f"{med:g}" if med is not None else dash),
             ("Explicitly modified", percent(data["modified"], n)),
-            ("Multi-protein / mapped", percent(data["multiple_mappings"], data["mapped"])
-             if data["mapped"] else dash),
+            ("Multi-protein / mapped",
+             f"{data['multiple_mappings']:,}/{data['mapped']:,} "
+             f"({100 * data['multiple_mappings'] / data['mapped']:.1f}%)" if data["mapped"] else dash),
         ]
         m = data["missed_cleavages"]
         if m is not None:
@@ -454,19 +465,22 @@ def human_report(report, color, width, unicode=True):
     if columns:
         label_width = max(len(label) for label, _ in columns[0][1])
         sizes = [max([len(title)] + [len(v) for _, v in rows]) for title, rows in columns]
-        enzyme = "Enzyme " + report["enzyme"]
+        enzyme = report["enzyme"].capitalize() + " digestion"
         if width >= label_width + sum(sizes) + 2 * len(columns):
-            lines.append(paint(enzyme.ljust(label_width), muted) + "".join(
+            lines.append(paint("Target results".ljust(label_width), cyan) + "".join(
                 "  " + paint(title.rjust(size), cyan) for (title, _), size in zip(columns, sizes)))
             for index, (label, _) in enumerate(columns[0][1]):
+                if label == "With missed cleavage":
+                    lines.extend(["", paint(enzyme, cyan)])
                 values = [rows[index][1].rjust(size) for (_, rows), size in zip(columns, sizes)]
                 style = gold if index == 0 else bold
                 lines.append(label.ljust(label_width) + "".join("  " + paint(v, style) for v in values))
         else:
-            lines.append(paint(enzyme, muted))
             for title, rows in columns:
                 lines.append(paint(title, cyan))
                 for label, val in rows:
+                    if label == "With missed cleavage":
+                        lines.extend(paint(line, cyan) for line in textwrap.wrap(enzyme, width))
                     for line in textwrap.wrap(f"{label}  {val}", width=width, subsequent_indent="  "):
                         lines.append(paint(line, gold) if label == "Accepted IDs" else line)
         lines.append("")
@@ -532,7 +546,7 @@ def main(argv=None):
         parser.error("--protein-separator requires a nonempty string")
     try:
         report = summarize(args, xml, tables)
-    except (OSError, ValueError, EOFError) as error:
+    except (OSError, ValueError, EOFError, LookupError, zlib.error) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     if args.format == "json":
         print(json.dumps(report, indent=2, allow_nan=False))

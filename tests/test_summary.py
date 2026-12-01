@@ -28,6 +28,12 @@ class BackboneTests(unittest.TestCase):
             "PEM+15.9949CK": ("PEMCK", True),
             "PEPC-17.5K": ("PEPCK", True),
             "M(UniMod:35)AK": ("MAK", True),
+            "M+1.59949e+01K": ("MK", True),
+            "M+1.59949E+01K": None,
+            "M[+1.59949E+01]K": ("MK", True),
+            "K.PEPTIDEc[Amidated]K.R": None,
+            "CK[15]-TT": None,
+            "C[]R": None,
             "R.PEPTIDE[+1.05].-": ("PEPTIDE", True),
             "AK[UNIMOD:1": None,
             "R.K.A.B": None,
@@ -125,12 +131,24 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("\x1b", plain.stdout)
         force = self.invoke(*self.tables, "--color", "always")
         self.assertIn("\x1b[", force.stdout)
-        env = dict(os.environ, COLUMNS="36", PYTHONIOENCODING="ascii", NO_COLOR="1")
-        narrow = self.invoke(*self.tables, env=env)
-        self.assertEqual(narrow.returncode, 0, narrow.stderr)
-        self.assertLessEqual(max(map(len, narrow.stdout.splitlines())), 36)
-        self.assertIn("PSM q <= 0.01", narrow.stdout)
-        self.assertIn("With missed cleavage", narrow.stdout)
+        for width in (20, 24, 36):
+            env = dict(os.environ, COLUMNS=str(width), PYTHONIOENCODING="ascii", NO_COLOR="1")
+            narrow = self.invoke(*self.tables, env=env)
+            self.assertEqual(narrow.returncode, 0, narrow.stderr)
+            self.assertLessEqual(max(map(len, narrow.stdout.splitlines())), width)
+            self.assertIn("PSM q <= 0.01", narrow.stdout)
+            self.assertIn("With missed cleavage", narrow.stdout)
+
+    def test_unreadable_compressed_or_encoded_input(self):
+        folder = self.psm.parent
+        bad_xml = folder / "bad.xml"
+        bad_xml.write_text('<?xml version="1.0" encoding="no-such-encoding"?><percolator_output/>')
+        bad_gzip = folder / "corrupt.xml.gz"
+        bad_gzip.write_bytes(bytes.fromhex("1f8b08000000000000ff") + b"\xff" * 20)
+        for path in (bad_xml, bad_gzip):
+            p = self.invoke("--xml", path)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
 
     def test_user_errors(self):
         for args in ([], ["--psms", self.psm, "--psm-qvalue", "NaN"],

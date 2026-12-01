@@ -17,6 +17,25 @@ python3 percolator_summary.py \
   --psms target.psms.tsv --peptides target.peptides.tsv --proteins target.proteins.tsv
 ```
 
+On the supplied example, the Percolator 4.0.1 report reads in part
+
+```text
+Target results                               PSMs           Peptides
+Accepted IDs                               24,819              3,386
+Distinct bare sequences                     3,673              3,215
+Median length (aa)                             13                 13
+Explicitly modified                 2,885 (11.6%)         189 (5.6%)
+Multi-protein / mapped          454/24,819 (1.8%)    79/3,386 (2.3%)
+
+Trypsin digestion
+With missed cleavage                6,212 (25.0%)        759 (22.4%)
+Total missed sites                          7,364                870
+Mean missed sites / ID                       0.30               0.26
+IDs with 0 / 1 / 2+ sites  18,607 / 5,060 / 1,152  2,627 / 648 / 111
+
+452 protein groups · 453 distinct accessions
+```
+
 Each level defaults to **q-value ≤ 0.01**. Select a q-value or posterior error probability (PEP) separately for each level. For instance, this uses 1% PSM PEP and 0.5% peptide q-value, and leaves the protein cutoff at its default.
 
 ```sh
@@ -36,9 +55,11 @@ Use `--format json` for full-precision fractions and the exact missed-cleavage h
 | Missed cleavages | Number of internal bonds matching the selected enzyme rule. The report gives the count and fraction of IDs with at least one site, total sites, mean sites per accepted ID (including zeros), and counts of IDs with zero, one or two-plus sites. |
 | Protein groups, entries and accessions | TSV counts distinct passing `ProteinGroupId` values. POUT supplies protein entries without group IDs. Both count the distinct accessions in passing entries, expanding Percolator's comma-separated protein names. Literal commas in singleton accessions are ambiguous in this representation. |
 
-**Digestion.** The default is trypsin, which cleaves after K or R unless followed by P. Use `--enzyme trypsin/p` to include KP and RP, `lys-c` or `arg-c` for cleavage after K or R respectively with the same proline exception, or `none` to omit digestion metrics. The count uses only internal bonds in the bare sequence. For example, `R.AKRPQK.A` has one missed tryptic site after the internal K. The RP bond is blocked and the terminal K has no following residue within the peptide.
+**Digestion.** The default is trypsin, which cleaves after K or R unless followed by P. Use `--enzyme trypsin/p` to include KP and RP, `lys-c` or `arg-c` for cleavage after K or R respectively with the same proline exception, or `none` to omit digestion metrics. The count measures potential cleavage sites in the bare sequence and ignores modification-dependent effects on digestion. For example, `R.AKRPQK.A` has one missed tryptic site after the internal K. The RP bond is blocked and the terminal K has no following residue within the peptide.
 
 **Confidence and file provenance.** The tool applies inclusive cutoffs to the values written in each file. POUT often rounds scores more aggressively than TSV, which can change borderline calls. For proteins the TSV q-value is empirical. In XML the tool prefers `q_value_emp` when present and otherwise uses `q_value`, the model estimate. The text report identifies the source. NaN scores are excluded when that score is selected. A missing level is shown as unavailable, while a supplied level with zero passing rows has count zero.
+
+Percolator 3.06.0 omits many protein mappings from its TSVs. Use its POUT XML to measure mapping ambiguity. [Validation details](docs/validation.md)
 
 Use the TSVs from `--results-psms`, `--results-peptides` and `--results-proteins`. PSM and peptide TSVs share a header and target and decoy TSVs share a schema, so the file's origin matters. For mixed XML, the tool reads each record's native decoy flag. If a TSV was exported with a custom `--protein-name-separator`, pass the same delimiter with `--protein-separator`. Protein inference must have been run to report protein-level identifications.
 
