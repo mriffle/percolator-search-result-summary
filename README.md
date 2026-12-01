@@ -17,7 +17,16 @@ python3 percolator_summary.py \
   --psms target.psms.tsv --peptides target.peptides.tsv --proteins target.proteins.tsv
 ```
 
-On the supplied example, the Percolator 4.0.1 report reads in part
+To include the higher-precision precursor masses and explicit charge states from the original Comet search, supply its PIN alongside the results. This command runs against the local example.
+
+```sh
+python3 percolator_summary.py \
+  --psms work/rel-4-00-01/target.psms.tsv \
+  --peptides work/rel-4-00-01/target.peptides.tsv \
+  --proteins work/rel-4-00-01/target.proteins.tsv --pin work/comet/example.pin
+```
+
+The Percolator 4.0.1 report then reads in part
 
 ```text
 Target results                               PSMs           Peptides
@@ -33,7 +42,13 @@ Total missed sites                          7,364                870
 Mean missed sites / ID                       0.30               0.26
 IDs with 0 / 1 / 2+ sites  18,607 / 5,060 / 1,152  2,627 / 648 / 111
 
+PSM precursors
+Charge  2+ 52.2% · 3+ 39.1% · 4+ 7.5% · 5+ 1.3%
+Mass error (ppm)  signed median +0.23 · abs. median 0.80 · abs. P95 4.31
+Isotope offsets considered 0, +1, +2 (1,718/24,819 PSMs shifted)
+
 452 protein groups · 453 distinct accessions
+Groups with one accepted peptide  95/452 (21.0%)
 ```
 
 Each level defaults to **q-value ≤ 0.01**. Select a q-value or posterior error probability (PEP) separately for each level. For instance, this uses 1% PSM PEP and 0.5% peptide q-value, and leaves the protein cutoff at its default.
@@ -54,6 +69,13 @@ Use `--format json` for full-precision fractions and the exact missed-cleavage h
 | Multi-protein / mapped | Rows listing two or more distinct protein accessions, as a fraction of accepted rows with at least one mapping. This includes every accession on an accepted target row, including a decoy accession if the exporter lists one alongside a target. |
 | Missed cleavages | Number of internal bonds matching the selected enzyme rule. The report gives the count and fraction of IDs with at least one site, total sites, mean sites per accepted ID (including zeros), and counts of IDs with zero, one or two-plus sites. |
 | Protein groups, entries and accessions | TSV counts distinct passing `ProteinGroupId` values. POUT supplies protein entries without group IDs. Both count the distinct accessions in passing entries, expanding Percolator's comma-separated protein names. Literal commas in singleton accessions are ambiguous in this representation. |
+| Groups with one accepted peptide | Fraction of **all passing TSV protein groups** supported by exactly one distinct accepted amino acid sequence. The tool intersects each group's native `peptideIds` with passing peptide-level identifications at the modified-sequence level, then collapses modification states of the same sequence. Groups with zero surviving peptides stay in the denominator. This requires both target tables and the protein-to-peptide evidence column. |
+
+**Precursor charge.** Percentages use accepted PSMs with an available charge. With `--pin`, the tool joins the search input to the results by PSM ID and reads charge indicators such as `Charge2` and `Charge3`. Without explicit charge, the tool can infer it when all passing IDs follow Comet's `run_scan_charge_rank` convention. The report labels inferred charges. Use `--no-comet-ids` for another exporter that uses similar identifiers with a different meaning. [Comet PIN format as written by the search engine](https://github.com/UWPR/Comet/blob/v2026.03.0/CometSearch/CometWritePercolator.cpp)
+
+**Precursor mass accuracy.** POUT XML can provide observed and calculated precursor masses directly. For a standard Percolator PSM TSV, supply the matching PIN. For each accepted PSM with both masses, the tool subtracts the allowed isotope offset that puts the observed mass closest to the calculated mass, using approximately 1.003355 Da per isotope. These are inferred offsets on the precursor mass scale. The signed error is the corrected mass difference divided by calculated mass, multiplied by one million. Median signed error measures bias. The median and nearest-rank 95th percentile of absolute errors measure typical and upper-tail deviation.
+
+The default offsets `0,1,2` match the example search. Set `--isotope-offsets` to the offsets your search allowed, for example `--isotope-offsets=0` for monoisotopic-only searches or `--isotope-offsets=-1,0,1` for a search permitting either direction. The text report shows the offsets used and any partial coverage. JSON also gives charge counts and the inferred isotope-offset histogram.
 
 **Digestion.** The default is trypsin, which cleaves after K or R unless followed by P. Use `--enzyme trypsin/p` to include KP and RP, `lys-c` or `arg-c` for cleavage after K or R respectively with the same proline exception, or `none` to omit digestion metrics. The count measures potential cleavage sites in the bare sequence and ignores modification-dependent effects on digestion. For example, `R.AKRPQK.A` has one missed tryptic site after the internal K. The RP bond is blocked and the terminal K has no following residue within the peptide.
 
@@ -69,6 +91,6 @@ Use the TSVs from `--results-psms`, `--results-peptides` and `--results-proteins
 python3 -m unittest discover -s tests -v
 ```
 
-The production readers stream native records into per-level accumulators. Memory use depends primarily on the number of distinct accepted sequences and protein identifiers. Parser regressions and hand-counted CLI tests use small synthetic records, so they run without the search engines or the example data.
+The production readers stream native records into per-level accumulators. Computing exact precursor-error percentiles retains measurements for the accepted PSMs, and group support uses peptide identities from the two target tables. Parser regressions and hand-counted CLI tests use small synthetic records, so they run without the search engines or the example data.
 
 The example workflow downloads and runs the native programs locally. The real-data audit reads Comet's PIN features independently and compares them with the CLI's JSON output. The repository excludes example data, downloaded tools and search products. See the [local search workflow](docs/workflow.md) and the [version matrix and validation results](docs/validation.md).

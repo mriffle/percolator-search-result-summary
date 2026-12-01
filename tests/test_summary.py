@@ -163,6 +163,23 @@ class CliTests(unittest.TestCase):
             self.assertIn("PSM q <= 0.01", narrow.stdout)
             self.assertIn("With missed cleavage", narrow.stdout)
 
+    def test_optional_qc_in_terminal_output(self):
+        self.psm.write_text(HEADER.rstrip() + "\tExpMass\tCalcMass\n"
+                            "run_100_2_1\t1\t0\t0\tPEPTIDE\tP1\t1002.006710\t1000\n"
+                            "run_101_3_1\t1\t0\t0\tPEPTIDE\tP1\t0\t0\n")
+        self.protein.write_text("ProteinId\tProteinGroupId\tq-value\tposterior_error_prob\tpeptideIds\n"
+                               "P1\t1\t0\t0\tARRK\nP2\t2\t0\t0\tPEPTIDE\n")
+        result = self.invoke(*self.tables)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for phrase in ("2+ 50.0%", "3+ 50.0%", "2 inferred from Comet-style IDs",
+                       "1/1 PSMs shifted", "1/2 PSMs", "abs. P95 0.00",
+                       "Groups with one accepted peptide  1/2 (50.0%)",
+                       "Groups with no accepted peptide  1"):
+            self.assertIn(phrase, result.stdout)
+        narrow = self.invoke(*self.tables, env=dict(os.environ, COLUMNS="24", PYTHONIOENCODING="ascii"))
+        self.assertEqual(narrow.returncode, 0, narrow.stderr)
+        self.assertLessEqual(max(map(len, narrow.stdout.splitlines())), 24)
+
     def test_unreadable_compressed_or_encoded_input(self):
         folder = self.psm.parent
         bad_xml = folder / "bad.xml"

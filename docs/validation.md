@@ -26,6 +26,12 @@ For 4.0.1 the 452 groups contained 453 distinct reported protein accessions. The
 | Mean missed sites per ID | 0.2967 | 0.2569 |
 | IDs with 0 / 1 / 2 missed sites | 18,607 / 5,060 / 1,152 | 2,627 / 648 / 111 |
 
+All 24,819 accepted 4.0.1 PSMs joined to a target PIN row. The charge indicators counted 12,949 at 2+, 9,700 at 3+, 1,852 at 4+ and 318 at 5+. Each agreed with the charge encoded in its Comet ID.
+
+The example's Comet parameter `isotope_error = 2` allows offsets 0, +1 and +2. The closest allowed mass accounted for 23,101, 1,528 and 190 PSMs respectively. Using the PIN masses, the median signed residual was **+0.235 ppm**, the median absolute residual was **0.802 ppm**, and the nearest-rank 95th percentile of absolute residuals was **4.312 ppm**. POUT rounds observed and calculated masses separately. For the 3.8.1 example this yielded a median absolute residual of 0.826 ppm from XML and 0.802 ppm from the corresponding PIN.
+
+Of the 452 accepted 4.0.1 TSV protein groups, **95 (21.0%)** had exactly one accepted bare peptide sequence and zero had none. This calculation first intersects each group's native inference evidence with the peptide forms passing the separate peptide cutoff. It then counts distinct bare sequences within that group.
+
 ## Independent checks
 
 After running the [local workflow](workflow.md), run the verifier from the repository root.
@@ -34,11 +40,13 @@ After running the [local workflow](workflow.md), run the verifier from the repos
 python3 scripts/verify_results.py work/rel-*
 ```
 
-The verifier invokes the CLI as a separate process. For each format it performs three checks with independent cutoffs, giving 78 complete report comparisons. The first uses all CLI defaults. The second uses PSM, peptide and protein PEP cutoffs of 0.01, 0.02 and 0.03. The third uses PSM PEP 0.005, peptide q-value 0.02 and protein PEP 0.015. It exits on any mismatch and prints a result line for each successful comparison.
+The verifier invokes the CLI as a separate process. For each format it performs three checks with independent cutoffs, giving 78 complete report comparisons. The first uses all default confidence cutoffs. The second uses PSM, peptide and protein PEP cutoffs of 0.01, 0.02 and 0.03. The third uses PSM PEP 0.005, peptide q-value 0.02 and protein PEP 0.015. The checks cover native-only and PIN-augmented reports, two sets of allowed isotope offsets and disabled charge inference. The verifier exits on any mismatch and prints a result line for each successful comparison.
 
 - Select targets using the native target TSVs or the XML decoy flag. Require each PSM or peptide to match a target Comet PIN entry by ID or modified sequence. Apply decimal comparisons to the confidence values recorded in the input.
 - Read the number of missed sites and peptide length from Comet’s independent `enzInt` and `PepLen` features. Aggregate these upstream measurements to verify the whole histogram, total, affected fraction, mean and median length. Inspect the PIN’s variable mass annotations for bare-sequence counts and explicitly modified IDs. [Comet PIN writer](https://github.com/UWPR/Comet/blob/v2026.03.0/CometSearch/CometWritePercolator.cpp)
 - Compare the native PSM and peptide accessions to the original Comet mappings. Count distinct protein accessions and TSV group identifiers directly from passing protein inference records.
+- Check charge histograms against the PIN's one-hot charge fields. Compute isotope offsets and residuals from the printed mass pairs using decimal arithmetic. Compare the full offset distribution, signed and absolute medians and nearest-rank 95th percentile to the CLI.
+- Join the protein TSV's `peptideIds` to passing modified peptide forms before collapsing repeated backbones by group. Check the fraction of singleton groups, including groups with zero passing sequences in the denominator. Native XML omits group IDs.
 - Compare all of these values with the JSON emitted by the CLI. Hand-calculated regression tests additionally exercise cutoffs at equality, missing levels, decoy exclusion, differing XML protein q-value fields, modified sequences, nontryptic rules and terminal rendering. Run them with `python3 -m unittest discover -s tests`.
 
 ## Native format differences found by the audit

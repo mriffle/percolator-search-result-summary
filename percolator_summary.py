@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import sys
 import textwrap
 import xml.etree.ElementTree as ET
@@ -16,7 +17,9 @@ from collections import Counter, namedtuple
 from pathlib import Path
 
 
-Record = namedtuple("Record", "level identifier sequence qvalue pep proteins qvalue_source")
+Precursor = namedtuple("Precursor", "charge masses", defaults=(None, None))
+Record = namedtuple("Record", "level identifier sequence qvalue pep proteins qvalue_source "
+                    "mapped_peptides precursor", defaults=(None, Precursor()))
 
 
 def _open_result(path, mode):
@@ -51,6 +54,64 @@ def _native_id(value, field):
     return value.strip()
 
 
+def _optional_number(text):
+    if text is None or text.strip().lower() in ("", "na", "n/a"):
+        return None
+    value = float(text)
+    return value if math.isfinite(value) else None
+
+
+def _mass_pair(observed, calculated):
+    # Percolator can serialize zero for a missing mass. Never mix a mass
+    # from one source with a partner from another source or precision.
+    observed = _optional_number(observed)
+    calculated = _optional_number(calculated)
+    if observed and calculated and min(observed, calculated) > 0:
+        return observed, calculated
+    return None
+
+
+def _positive_charge(text):
+    value = _optional_number(text)
+    if value and value > 0:
+        if not value.is_integer():
+            raise ValueError(f"invalid precursor charge {text!r}")
+        return int(value)
+    return None
+
+
+class PrecursorColumns:
+    """Recognize explicit charge and mass measurements by tabular column name."""
+
+    def __init__(self, header):
+        # Accept ExpMass and exp_mass but never interpret an m/z as a mass.
+        names = {key.lower().replace("_", ""): i for i, key in enumerate(header)}
+        self.charge = names.get("charge")
+        self.exp = names.get("expmass")
+        self.calc = names.get("calcmass")
+        self.indicators = [(int(key[6:]), i) for key, i in names.items()
+                           if re.fullmatch(r"charge[1-9][0-9]*", key)]
+
+    def read(self, fields):
+        charge = _positive_charge(fields[self.charge]) if self.charge is not None else None
+        if self.indicators:
+            active = []
+            for state, i in self.indicators:
+                value = _optional_number(fields[i])
+                if value == 1:
+                    active.append(state)
+                elif value not in (0, None):
+                    raise ValueError(f"Charge{state} indicator must be zero or one")
+            if len(active) > 1 or (active and charge and charge != active[0]):
+                raise ValueError("conflicting precursor charge indicators")
+            if active:
+                charge = active[0]
+        masses = None
+        if self.exp is not None and self.calc is not None:
+            masses = _mass_pair(fields[self.exp], fields[self.calc])
+        return Precursor(charge, masses)
+
+
 def _xml_record(node, level, namespace):
     """Read direct children only. The nested peptide references have no scores."""
     attributes = {key.rsplit("}", 1)[-1]: value for key, value in node.attrib.items()}
@@ -62,6 +123,7 @@ def _xml_record(node, level, namespace):
     field = level + "_id"
     identifier = _native_id(attributes.get(field), field)
     pep = _probability(node.findtext(namespace + "pep"), "PEP")
+    precursor = Precursor()
     q_field = "q_value"
     q_source = None
     if level == "protein":
@@ -78,12 +140,15 @@ def _xml_record(node, level, namespace):
             if item.text and item.text.strip()
         )
         if level == "psm":
+            precursor = Precursor(_positive_charge(node.findtext(namespace + "charge")),
+                                  _mass_pair(node.findtext(namespace + "exp_mass"),
+                                             node.findtext(namespace + "calc_mass")))
             peptide = node.find(namespace + "peptide_seq")
             sequence = _native_id(peptide.get("seq") if peptide is not None else None, "peptide_seq/@seq")
         else:
             sequence = identifier
     qvalue = _probability(node.findtext(namespace + q_field), "q-value")
-    return Record(level, identifier, sequence, qvalue, pep, proteins, q_source)
+    return Record(level, identifier, sequence, qvalue, pep, proteins, q_source, precursor=precursor)
 
 
 def read_xml(path, consume):
@@ -176,11 +241,13 @@ def read_tsv(path, level, consume, protein_separator="\t"):
         if len(set(header)) != len(header):
             raise ValueError(f"{path}: duplicate column names")
         index = {name: i for i, name in enumerate(header)}
+        precursor_columns = PrecursorColumns(header) if level == "psm" else None
         protein_column = index.get("proteinIds")
         for line_number, line in enumerate(source, start=2):
             if not line.strip():
                 continue
             fields = line.rstrip("\r\n").split("\t")
+            mapped_peptides = None
             try:
                 if level == "protein":
                     if len(fields) != len(header):
@@ -189,6 +256,8 @@ def read_tsv(path, level, consume, protein_separator="\t"):
                     protein_ids = _native_id(fields[index["ProteinId"]], "ProteinId")
                     proteins = _accessions([protein_ids], ",")
                     sequence = ""
+                    if "peptideIds" in index:
+                        mapped_peptides = _protein_peptide_ids(fields[index["peptideIds"]])
                 else:
                     # 3.05 wrote no final delimiter for an unmapped peptide.
                     if len(fields) == len(header) - 1 and protein_column == len(header) - 1:
@@ -205,10 +274,13 @@ def read_tsv(path, level, consume, protein_separator="\t"):
                     identifier = psm_id if level == "psm" else sequence
                 qvalue = _probability(fields[index["q-value"]], "q-value")
                 pep = _probability(fields[index["posterior_error_prob"]], "PEP")
+                precursor = precursor_columns.read(fields) if precursor_columns else Precursor()
             except ValueError as exc:
                 raise ValueError(f"{path}:{line_number}: {exc}") from exc
-            consume(Record(level, identifier, sequence, qvalue, pep, proteins,
-                           "empirical" if level == "protein" else None))
+            record = Record(level, identifier, sequence, qvalue, pep, proteins,
+                            "empirical" if level == "protein" else None,
+                            mapped_peptides=mapped_peptides, precursor=precursor)
+            consume(record)
     return {level}
 
 
@@ -226,6 +298,35 @@ MASS_SHIFT = re.compile(r"[+-](?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+|E\d+)?")
 BRACKETS = {"[": "]", "(": ")", "{": "}"}
 
 
+def _protein_peptide_ids(value):
+    """Read space-separated native peptideIds, keeping spaces inside modifications."""
+    forms = []
+    closing = []
+    start = 0
+    for i, ch in enumerate(value):
+        if ch in BRACKETS:
+            closing.append(BRACKETS[ch])
+        elif ch in "])}":
+            if not closing or closing.pop() != ch:
+                return None
+        elif ch.isspace() and not closing:
+            if start < i:
+                forms.append(value[start:i])
+            start = i + 1
+    if closing:
+        return None
+    if start < len(value):
+        forms.append(value[start:])
+    return tuple(forms) if forms else None
+
+
+def peptide_form(sequence):
+    """Retain modification identity while removing paired protein flanks."""
+    sequence = sequence.strip()
+    match = FLANKS.fullmatch(sequence)
+    return match[2] if match else sequence
+
+
 def peptide_backbone(sequence):
     """Remove paired flanks and explicit modifications, preserving residue order.
 
@@ -233,10 +334,7 @@ def peptide_backbone(sequence):
     names such as M[Oxidation (M)] must never contribute amino acid letters.
     Lowercase n/c before a bracket are terminal markers used by search engines.
     """
-    sequence = sequence.strip()
-    match = FLANKS.fullmatch(sequence)
-    if match:
-        sequence = match[2]
+    sequence = peptide_form(sequence)
     if sequence.isascii() and sequence.isalpha() and sequence.isupper():
         return sequence, False
 
@@ -321,6 +419,7 @@ class PeptideMetrics:
         self.lengths[len(sequence)] += 1
         if self.enzyme is not None:
             self.missed[len(self.enzyme.findall(sequence))] += 1
+        return sequence
 
     def result(self):
         count = sum(self.lengths.values())
@@ -346,6 +445,130 @@ class PeptideMetrics:
         }
 
 
+ISOTOPE_SPACING = 1.003354835  # 13C - 12C, Da
+COMET_ID = re.compile(r".+_[1-9][0-9]*_([1-9][0-9]*)_[1-9][0-9]*")
+
+
+class PrecursorMetrics:
+    """Summarize accepted PSMs, optionally joining their search-engine PIN."""
+
+    def __init__(self, pin, offsets, infer_charge):
+        self.pin = pin
+        self.pending = {}
+        self.offsets = offsets
+        self.infer_charge = infer_charge
+        self.charges = Counter()
+        self.inferred = Counter()
+        self.errors = []
+        self.isotopes = Counter()
+
+    def add(self, record):
+        if self.pin:
+            if record.identifier in self.pending:
+                raise ValueError(f"ambiguous PIN join: duplicate accepted PSM ID {record.identifier!r}")
+            self.pending[record.identifier] = (record.sequence, record.precursor)
+        else:
+            self.measure(record.identifier, record.precursor)
+
+    def measure(self, identifier, precursor):
+        charge, masses = precursor
+        if charge:
+            self.charges[charge] += 1
+        if self.infer_charge:
+            match = COMET_ID.fullmatch(identifier)
+            if not match or (charge and charge != int(match[1])):
+                self.infer_charge = False
+            elif not charge:
+                self.inferred[int(match[1])] += 1
+        if masses:
+            observed, calculated = masses
+            delta = observed - calculated
+            offset = min(self.offsets, key=lambda k: abs(delta - k * ISOTOPE_SPACING))
+            ppm = (delta - offset * ISOTOPE_SPACING) / calculated * 1e6
+            if not math.isfinite(ppm):
+                raise ValueError(f"invalid precursor mass error for {identifier!r}")
+            self.errors.append(ppm)
+            self.isotopes[offset] += 1
+
+    def join_pin(self):
+        """Use an exact target ID join. Preserve native values for unmatched rows."""
+        matched = set()
+        with _open_result(self.pin, "rt") as source:
+            header = source.readline().rstrip("\r\n").split("\t")
+            names = {name.lower(): i for i, name in enumerate(header)}
+            id_col = names.get("specid", names.get("psmid"))
+            if id_col is None or "label" not in names:
+                raise ValueError(f"{self.pin}: expected PIN SpecId or PSMId and Label columns")
+            if len(names) != len(header):
+                raise ValueError(f"{self.pin}: duplicate PIN column names")
+            columns = PrecursorColumns(header)
+            if (columns.charge is None and not columns.indicators
+                    and (columns.exp is None or columns.calc is None)):
+                raise ValueError(f"{self.pin}: no charge columns or ExpMass/CalcMass pair")
+            for n, line in enumerate(source, 2):
+                if not line.strip():
+                    continue
+                fields = line.rstrip("\r\n").split("\t")
+                try:
+                    identifier = fields[id_col].strip()
+                    if identifier == "DefaultDirection" or int(fields[names["label"]]) != 1:
+                        continue
+                    if identifier in matched:
+                        raise ValueError(f"duplicate target PIN ID {identifier!r}")
+                    if identifier not in self.pending:
+                        continue
+                    sequence, native = self.pending.pop(identifier)
+                    if "peptide" in names and peptide_form(sequence) != peptide_form(fields[names["peptide"]]):
+                        raise ValueError(f"peptide mismatch for {identifier!r}")
+                    prec = columns.read(fields)
+                    if prec.charge and native.charge and prec.charge != native.charge:
+                        raise ValueError(f"charge mismatch for {identifier!r}")
+                    self.measure(identifier, Precursor(prec.charge or native.charge, prec.masses or native.masses))
+                    matched.add(identifier)
+                except (ValueError, IndexError) as exc:
+                    raise ValueError(f"{self.pin}:{n}: {exc}") from exc
+        if self.pending and not matched:
+            raise ValueError(f"{self.pin}: no target PIN IDs match the accepted PSMs")
+        for identifier, (_, precursor) in self.pending.items():
+            self.measure(identifier, precursor)
+        self.pending.clear()
+        return len(matched)
+
+    def result(self):
+        result = {"charge_distribution": None, "mass_accuracy": None}
+        if self.pin:
+            result["pin_matched"] = self.join_pin()
+        inferred = self.inferred if self.infer_charge else Counter()
+        charges = self.charges + inferred
+        if charges:
+            result["charge_distribution"] = {
+                "count": sum(charges.values()), "histogram": dict(sorted(charges.items())),
+                "inferred_from_id": sum(inferred.values()),
+            }
+        if self.errors:
+            absolute = sorted(abs(value) for value in self.errors)
+            n = len(absolute)
+            result["mass_accuracy"] = {
+                "count": n, "median_signed_ppm": statistics.median(self.errors),
+                "median_absolute_ppm": statistics.median(absolute),
+                "p95_absolute_ppm": absolute[(95 * n + 99) // 100 - 1],
+                "isotope_offsets": list(self.offsets),
+                "offset_histogram": dict(sorted(self.isotopes.items())),
+            }
+        return result
+
+
+def isotope_offsets(text):
+    try:
+        offsets = sorted({int(item) for item in text.split(",")})
+        # Ensure every allowed integer corresponds to a finite mass shift.
+        if not all(math.isfinite(i * ISOTOPE_SPACING) for i in offsets):
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("expected comma-separated integer isotope offsets") from None
+    return offsets
+
+
 def summarize(args, xml, tables):
     filters = {}
     for level in LEVELS:
@@ -353,15 +576,20 @@ def summarize(args, xml, tables):
         qvalue = getattr(args, level + "_qvalue")
         filters[level] = ({"score": "pep", "cutoff": pep} if pep is not None else
                           {"score": "qvalue", "cutoff": 0.01 if qvalue is None else qvalue})
+    precursors = PrecursorMetrics(args.pin, args.isotope_offsets, not args.no_comet_ids)
     peptide_metrics = {k: PeptideMetrics(args.enzyme) for k in ("psm", "peptide")}
-    group_ids = set()
+    # Protein TSV lists the peptide forms used for inference. Intersect those
+    # links with passing native peptide IDs before merging modification states.
+    measure_support = "protein" in tables and "peptide" in tables
+    accepted_forms = {}
+    group_sequences = {}
     accessions = set()
     sources = set()
     entries = 0
     unavailable = Counter()
 
     def consume(record):
-        nonlocal entries
+        nonlocal entries, measure_support
         level = record.level
         criterion = filters[level]
         if level == "protein" and record.qvalue_source:
@@ -373,10 +601,22 @@ def summarize(args, xml, tables):
             if level == "protein":
                 entries += 1
                 if not xml:
-                    group_ids.add(record.identifier)
+                    support = group_sequences.setdefault(record.identifier, set())
+                    if measure_support:
+                        if record.mapped_peptides is None:
+                            measure_support = False
+                        else:
+                            for mapped in record.mapped_peptides:
+                                bare = accepted_forms.get(peptide_form(mapped))
+                                if bare is not None:
+                                    support.add(bare)
                 accessions.update(record.proteins)
             else:
-                peptide_metrics[level].add(record)
+                bare = peptide_metrics[level].add(record)
+                if level == "psm":
+                    precursors.add(record)
+                if level == "peptide" and measure_support:
+                    accepted_forms[peptide_form(record.sequence)] = bare
 
     present = set()
     if xml:
@@ -385,26 +625,80 @@ def summarize(args, xml, tables):
         # PSM and peptide tables have identical headers. Catch accidental
         # reuse of the same file, even via a symbolic link or hard link.
         seen = {}
-        for level, path in tables.items():
+        # Group support requires the accepted peptide forms before proteins.
+        for level in LEVELS:
+            if level not in tables:
+                continue
+            path = tables[level]
             stat = os.stat(path)
             identity = (stat.st_dev, stat.st_ino)
             if identity in seen:
                 raise ValueError(f"{path}: {level} and {seen[identity]} require distinct result files")
             seen[identity] = level
             present.update(read_tsv(path, level, consume, protein_separator=args.protein_separator))
+    if args.pin and "psm" not in present:
+        raise ValueError("--pin requires PSM results")
     report = {"format": "xml" if xml else "tsv", "enzyme": args.enzyme, "filters": filters}
     for level in LEVELS:
         if level not in present:
             report[level] = None
             continue
         if level == "protein":
+            total = len(group_sequences)
+            single_peptide_support = None
+            if measure_support and total:
+                one = sum(len(seqs) == 1 for seqs in group_sequences.values())
+                single_peptide_support = {
+                    "groups_with_one": one,
+                    "groups_with_zero": sum(not seqs for seqs in group_sequences.values()),
+                    "total_groups": total,
+                    "fraction": one / total,
+                }
             report[level] = {"entries": entries, "accessions": len(accessions),
-                             "groups": None if xml else len(group_ids),
+                             "groups": None if xml else total,
+                             "single_peptide_support": single_peptide_support,
                              "qvalue_sources": sorted(sources)}
         else:
             report[level] = peptide_metrics[level].result()
+            if level == "psm":
+                report[level].update(precursors.result())
         report[level]["unavailable_score"] = unavailable[level]
     return report
+
+
+def precursor_report_rows(psm, separator):
+    """Format optional precursor metrics, including their measurement coverage."""
+    if not psm:
+        return []
+    rows = []
+    charge = psm["charge_distribution"]
+    if charge:
+        n = charge["count"]
+        bins = (f"{z}+ {count / n:.1%}" for z, count in sorted(charge["histogram"].items()))
+        rows.append("Charge  " + separator.join(bins))
+        notes = []
+        if charge["inferred_from_id"]:
+            notes.append(f"{charge['inferred_from_id']:,} inferred from Comet-style IDs")
+        if n < psm["count"]:
+            notes.append(f"charge available for {n:,}/{psm['count']:,} PSMs")
+        if notes:
+            rows.append(separator.join(notes))
+    mass = psm["mass_accuracy"]
+    if mass:
+        errors = (f"signed median {mass['median_signed_ppm']:+.2f}",
+                  f"abs. median {mass['median_absolute_ppm']:.2f}",
+                  f"abs. P95 {mass['p95_absolute_ppm']:.2f}")
+        rows.append("Mass error (ppm)  " + separator.join(errors))
+        shifted = sum(count for k, count in mass["offset_histogram"].items() if k != 0)
+        offsets = ", ".join(f"{k:+d}" if k else "0" for k in mass["isotope_offsets"])
+        detail = f"Isotope offsets considered {offsets} ({shifted:,}/{mass['count']:,} PSMs shifted)"
+        if mass["count"] < psm["count"]:
+            detail += separator + f"masses available for {mass['count']:,}/{psm['count']:,} PSMs"
+        rows.append(detail)
+    matched = psm.get("pin_matched")
+    if matched is not None and matched < psm["count"]:
+        rows.append(f"PIN matched {matched:,}/{psm['count']:,} accepted PSMs.")
+    return rows
 
 
 def human_report(report, color, width, unicode=True):
@@ -484,6 +778,12 @@ def human_report(report, color, width, unicode=True):
                     for line in textwrap.wrap(f"{label}  {val}", width=width, subsequent_indent="  "):
                         lines.append(paint(line, gold) if label == "Accepted IDs" else line)
         lines.append("")
+    precursor_rows = precursor_report_rows(report["psm"], dot)
+    if precursor_rows:
+        lines.append(paint("PSM precursors", cyan))
+        for row in precursor_rows:
+            lines.extend(textwrap.wrap(row, width))
+        lines.append("")
     p = report["protein"]
     if p is not None:
         if p["groups"] is None:
@@ -492,6 +792,14 @@ def human_report(report, color, width, unicode=True):
             primary = f"{p['groups']:,} protein groups"
         lines.extend(paint(line, gold) for line in textwrap.wrap(
             dot.join([primary, f"{p['accessions']:,} distinct accessions"]), width=width))
+        support = p["single_peptide_support"]
+        if support and support["total_groups"]:
+            lines.extend(textwrap.wrap(
+                f"Groups with one accepted peptide  {support['groups_with_one']:,}/"
+                f"{support['total_groups']:,} ({support['fraction']:.1%})", width))
+            if support["groups_with_zero"]:
+                lines.extend(textwrap.wrap(
+                    f"Groups with no accepted peptide  {support['groups_with_zero']:,}", width))
         if report["filters"]["protein"]["score"] == "qvalue" and p["qvalue_sources"]:
             source = " / ".join(p["qvalue_sources"])
             lines.extend(textwrap.wrap(f"Protein q-values: {source}.", width=width))
@@ -530,6 +838,12 @@ def main(argv=None):
                            help=f"{level} q-value cutoff (default 0.01)")
         group.add_argument(f"--{level}-pep", type=probability, metavar="PEP",
                            help=f"filter {level} by posterior error probability")
+    parser.add_argument("--pin", metavar="FILE",
+                        help="matching search-engine PIN for PSM charge and precursor masses (also .gz)")
+    parser.add_argument("--isotope-offsets", type=isotope_offsets, default=[0, 1, 2], metavar="LIST",
+                        help="allowed 13C isotope offsets for precursor mass error (default 0,1,2)")
+    parser.add_argument("--no-comet-ids", action="store_true",
+                        help="disable charge inference from Comet-style run_scan_charge_rank identifiers")
     parser.add_argument("--enzyme", choices=ENZYMES, default="trypsin",
                         help="cleavage rule for sequence QC (default trypsin, none disables)")
     parser.add_argument("--protein-separator", default="\t", metavar="SEP",
