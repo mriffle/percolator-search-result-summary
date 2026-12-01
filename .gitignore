@@ -1,0 +1,8 @@
+# User-supplied spectra, databases, and local search runs
+/example-dda-data/
+/.local/
+/work/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
