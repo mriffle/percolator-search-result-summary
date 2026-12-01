@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 import percolator_summary as summary
+from tests.test_readers import POUT
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +115,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(r["peptide"]["modified"], 1)
         self.assertEqual(r["protein"]["accessions"], 1)
         self.assertEqual(r["psm"]["unavailable_score"], 0)
+
+    def test_xml_confidence_and_group_availability(self):
+        xml = self.psm.with_name("results.pout.xml")
+        xml.write_text(POUT)
+        r = self.report(xml)
+        self.assertEqual(r["psm"]["count"], 1)
+        self.assertEqual(r["peptide"]["count"], 1)
+        self.assertEqual(r["protein"]["entries"], 1)
+        self.assertEqual(r["protein"]["accessions"], 2)
+        self.assertIsNone(r["protein"]["groups"])
+        r = self.report("--xml", xml, "--psm-pep", "1", "--protein-pep", "0.1")
+        self.assertEqual(r["psm"]["count"], 0)
+        self.assertEqual(r["protein"]["unavailable_score"], 1)
+
+    def test_incomplete_and_repeated_accession_mappings(self):
+        self.psm.write_text(HEADER +
+            "a\t0\t0\t0\tPEP\t\n"
+            "b\t0\t0\t0\tPEP\tP1\tP1\n"
+            "c\t0\t0\t0\tPEP\tP1\tP2\n")
+        result = self.report("--psms", self.psm)["psm"]
+        self.assertEqual((result["count"], result["mapped"], result["multiple_mappings"]),
+                         (3, 2, 1))
+        self.assertIn("1/2 (50.0%)", self.invoke("--psms", self.psm).stdout)
 
     def test_zero_vs_missing(self):
         r = self.report("--psms", self.psm, "--psm-qvalue", "0")
